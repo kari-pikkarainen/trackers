@@ -408,7 +408,7 @@ def _remap_ids(
     # Reference: trackeval/datasets/mot_challenge_2d_box.py:407-421
     if len(ids) == 0:
         return np.array([], dtype=np.intp)
-    return np.array([id_map[int(original_id)] for original_id in ids], dtype=np.intp)
+    return np.array([id_map[original_id] for original_id in ids.tolist()], dtype=np.intp)
 
 
 def _check_ground_truth_classes(

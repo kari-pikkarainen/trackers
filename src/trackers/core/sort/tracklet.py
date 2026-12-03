@@ -75,9 +75,12 @@ class SORTTracklet(BaseTracklet):
         Returns:
             Predicted bounding box `[x1, y1, x2, y2]`.
         """
+        self._prepare_predict()
         self.state_estimator.predict(timing.frame_step, timing.frame_rate)
-        self._advance_miss_clocks(timing)
+        self._finish_predict(timing)
         return self.state_estimator.state_to_bbox()
+
+    _batch_predict_method = predict
 
     def get_state_bbox(self) -> np.ndarray:
         """Get current bounding box estimate from the filter/state."""

@@ -25,6 +25,7 @@ from trackers.reid.fusion import (
 from trackers.utils.cmc import CMC, CMCConfig, CMCMethod
 from trackers.utils.detections import default_confidences
 from trackers.utils.iou import BaseIoU, IoU
+from trackers.utils.kalman_filter import _runs
 from trackers.utils.state_representations import (
     BaseStateEstimator,
     XCYCWHStateEstimator,
@@ -400,15 +401,14 @@ class BoTSORTTracker(BaseTracker):
             similarity_matrix, self.minimum_iou_threshold_first_assoc
         )
 
-        for row, col in matched:
-            self._assign_track_detection(
-                strack_pool[row],
-                high_boxes[col],
-                det_embeddings[col] if det_embeddings is not None else None,
-                int(high_indices[col]),
-                out_det_indices,
-                out_tracker_ids,
-            )
+        self._assign_matched(
+            [strack_pool[row] for row, _ in matched],
+            [high_boxes[col] for _, col in matched],
+            [det_embeddings[col] if det_embeddings is not None else None for _, col in matched],
+            [int(high_indices[col]) for _, col in matched],
+            out_det_indices,
+            out_tracker_ids,
+        )
 
         # Step 2: associate low-confidence detections to remaining *tracked* tracks
         # only (excluding lost tracks, following the original ByteTrack).
@@ -416,15 +416,14 @@ class BoTSORTTracker(BaseTracker):
         iou_matrix = self._get_iou_matrix(remaining_tracked, low_boxes, predicted_state_boxes)
         matched, _, unmatched_low = self._get_associated_indices(iou_matrix, self.minimum_iou_threshold_second_assoc)
 
-        for row, col in matched:
-            self._assign_track_detection(
-                remaining_tracked[row],
-                low_boxes[col],
-                None,
-                int(low_indices[col]),
-                out_det_indices,
-                out_tracker_ids,
-            )
+        self._assign_matched(
+            [remaining_tracked[row] for row, _ in matched],
+            [low_boxes[col] for _, col in matched],
+            [None for _ in matched],
+            [int(low_indices[col]) for _, col in matched],
+            out_det_indices,
+            out_tracker_ids,
+        )
 
         # Unmatched low-confidence detections
         for det_local_idx in sorted(unmatched_low):
@@ -449,16 +448,15 @@ class BoTSORTTracker(BaseTracker):
                 similarity_matrix, self.minimum_iou_threshold_unconfirmed_assoc
             )
 
-            for row, col in matched_uc:
-                orig_high_idx = unmatched_high_list[col]
-                self._assign_track_detection(
-                    unconfirmed_tracks[row],
-                    high_boxes[orig_high_idx],
-                    det_embeddings[orig_high_idx] if det_embeddings is not None else None,
-                    int(high_indices[orig_high_idx]),
-                    out_det_indices,
-                    out_tracker_ids,
-                )
+            matched_high = [unmatched_high_list[col] for _, col in matched_uc]
+            self._assign_matched(
+                [unconfirmed_tracks[row] for row, _ in matched_uc],
+                [high_boxes[index] for index in matched_high],
+                [det_embeddings[index] if det_embeddings is not None else None for index in matched_high],
+                [int(high_indices[index]) for index in matched_high],
+                out_det_indices,
+                out_tracker_ids,
+            )
 
             # Only remaining unmatched high-conf dets proceed to spawning
             unmatched_high = [unmatched_high_list[i] for i in remaining_uh]
@@ -498,6 +496,27 @@ class BoTSORTTracker(BaseTracker):
         result.tracker_id = np.array(out_tracker_ids, dtype=int)
         return result
 
+    def _assign_matched(
+        self,
+        tracks: list[BoTSORTTracklet],
+        bboxes: list[np.ndarray],
+        embeddings: list[np.ndarray | None],
+        global_det_indices: list[int],
+        out_det_indices: list[int],
+        out_tracker_ids: list[int],
+    ) -> None:
+        """Update matched tracks together and record output indices.
+
+        A replaced `_assign_track_detection` is called for every track instead.
+        """
+        if not _runs(self, "_assign_track_detection", BoTSORTTracker._assign_track_detection):
+            for track, bbox, embedding, index in zip(tracks, bboxes, embeddings, global_det_indices):
+                self._assign_track_detection(track, bbox, embedding, index, out_det_indices, out_tracker_ids)
+            return
+        BoTSORTTracklet.update_batch(tracks, bboxes)
+        for track, embedding, index in zip(tracks, embeddings, global_det_indices):
+            self._record_assignment(track, embedding, index, out_det_indices, out_tracker_ids)
+
     def _assign_track_detection(
         self,
         track: BoTSORTTracklet,
@@ -509,6 +528,17 @@ class BoTSORTTracker(BaseTracker):
     ) -> None:
         """Update a track from a matched detection and record output indices."""
         track.update(bbox)
+        self._record_assignment(track, embedding, global_det_index, out_det_indices, out_tracker_ids)
+
+    def _record_assignment(
+        self,
+        track: BoTSORTTracklet,
+        embedding: np.ndarray | None,
+        global_det_index: int,
+        out_det_indices: list[int],
+        out_tracker_ids: list[int],
+    ) -> None:
+        """Store the appearance of an updated track, confirm it, and record output indices."""
         if track.feature_bank is not None and embedding is not None:
             track.feature_bank.update(embedding, skip_normalize=True)
         if track.number_of_successful_updates >= self.minimum_consecutive_frames and track.tracker_id == -1:

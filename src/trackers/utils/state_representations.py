@@ -18,7 +18,7 @@ from trackers.utils.converters import (
     xyxy_to_xcycsr,
     xyxy_to_xywh,
 )
-from trackers.utils.kalman_filter import KalmanFilter
+from trackers.utils.kalman_filter import KalmanFilter, _runs
 from trackers.utils.motion_models import KalmanMotionModel, init_constant_velocity_filter
 
 
@@ -46,6 +46,11 @@ class StateRepresentation(Enum):
     XCYCSR = "xcycsr"
     XYXY = "xyxy"
     XCYCWH = "xcycwh"
+
+
+# Below these sizes, stacking costs more than it saves.
+_MIN_UPDATE_BATCH = 3
+_MIN_PREDICT_BATCH = 10
 
 
 class BaseStateEstimator(ABC):
@@ -169,6 +174,40 @@ class BaseStateEstimator(ABC):
         self.motion.apply(self.kf, frame_step, frame_rate)
         self.kf.predict()
 
+    @staticmethod
+    def _can_batch(estimators: Sequence[BaseStateEstimator], method: str) -> bool:
+        """Return whether `method` can run stacked: same standard code and layout, no shared filter."""
+        first = estimators[0]
+        state_dtype, covariance_dtype = first.kf.state.dtype, first.kf.state_covariance.dtype
+        estimator_method, filter_method = getattr(BaseStateEstimator, method), getattr(KalmanFilter, method)
+        return len({id(estimator.kf) for estimator in estimators}) == len(estimators) and all(
+            type(estimator) is type(first)
+            and _runs(estimator, method, estimator_method)
+            and _runs(estimator.kf, method, filter_method)
+            and estimator.kf.state.dtype == state_dtype
+            and estimator.kf.state_covariance.dtype == covariance_dtype
+            for estimator in estimators
+        )
+
+    @staticmethod
+    def _try_predict_batch(
+        estimators: Sequence[BaseStateEstimator], frame_step: float = 1.0, frame_rate: float | None = None
+    ) -> bool:
+        """Predict several estimators together, or return `False` if each must be predicted alone.
+
+        No filter has been predicted when this returns `False`.
+        """
+        if len(estimators) < _MIN_PREDICT_BATCH or not BaseStateEstimator._can_batch(estimators, "predict"):
+            return False
+        for estimator in estimators:
+            estimator.clamp_velocity(frame_step)
+            estimator.motion.apply(estimator.kf, frame_step, frame_rate)
+        try:
+            KalmanFilter.predict_batch([estimator.kf for estimator in estimators])
+        except (ValueError, FloatingPointError):
+            return False
+        return True
+
     def update(self, bbox: np.ndarray | None) -> None:
         """Update the filter with a new observation.
 
@@ -201,38 +240,31 @@ class BaseStateEstimator(ABC):
         if not estimators:
             return
 
-        def update_individually() -> None:
+        if not BaseStateEstimator._try_update_batch(estimators, bboxes):
             for estimator, bbox in zip(estimators, bboxes):
                 estimator.update(bbox)
 
-        reference = estimators[0]
-        if any(type(estimator) is not type(reference) for estimator in estimators):
-            update_individually()
-            return
-        # Equal types do not imply equal models: `set_kf_covariances` can give each estimator
-        # its own measurement noise, and batching would then reuse the reference model.
-        reference_kf = reference.kf
-        if any(
-            not np.array_equal(estimator.kf.observation_mtx, reference_kf.observation_mtx)
-            or not np.array_equal(estimator.kf.measurement_noise, reference_kf.measurement_noise)
-            for estimator in estimators
-        ):
-            update_individually()
-            return
-        # A subclass may override `update` to refresh noise or keep its own bookkeeping; batching
-        # would skip that, so those estimators keep the individual path.
-        if any(type(estimator).update is not BaseStateEstimator.update for estimator in estimators):
-            update_individually()
-            return
-        # Custom filters may implement their own correction or bookkeeping in update().
-        if any(type(estimator.kf).update is not KalmanFilter.update for estimator in estimators):
-            update_individually()
-            return
-        KalmanFilter.update_batch(
-            [estimator.kf for estimator in estimators],
-            [estimator.bbox_to_measurement(bbox) for estimator, bbox in zip(estimators, bboxes)],
-            check_models=False,
-        )
+    @staticmethod
+    def _try_update_batch(estimators: Sequence[BaseStateEstimator], bboxes: Sequence[np.ndarray]) -> bool:
+        """Update several estimators together, or return `False` if each must be updated alone.
+
+        No filter has been updated when this returns `False`.
+        """
+        if len(estimators) < _MIN_UPDATE_BATCH or not BaseStateEstimator._can_batch(estimators, "update"):
+            return False
+        # Equal types do not imply equal observation models. The measurement noise may differ.
+        # Comparing bytes is much cheaper than comparing the small arrays one by one.
+        if len({estimator.kf.observation_mtx.tobytes() for estimator in estimators}) > 1:
+            return False
+        try:
+            KalmanFilter.update_batch(
+                [estimator.kf for estimator in estimators],
+                [estimator.bbox_to_measurement(bbox) for estimator, bbox in zip(estimators, bboxes)],
+                check_models=False,
+            )
+        except (ValueError, FloatingPointError):
+            return False
+        return True
 
     def get_state(self) -> dict:
         """Snapshot the filter state for later restoration (e.g. ORU freeze).

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from typing import cast
 
 import numpy as np
 
@@ -395,6 +396,44 @@ class OCSORTTracklet(BaseTracklet):
             bbox: Bounding box `[x1, y1, x2, y2]`.
             timing: Predict timing for ORU replay sub-step scaling.
         """
+        self._prepare_observation(bbox, timing)
+        # (after ORU this is the final update at the correct time step;
+        #  without ORU this is the normal measurement update)
+        self.state_estimator.update(bbox)
+        self._record_observation(bbox)
+
+    _batch_update_method = update
+
+    @staticmethod
+    def update_batch(
+        tracklets: Sequence[BaseTracklet], bboxes: Sequence[np.ndarray], timing: PredictTiming = FIXED_RATE_TIMING
+    ) -> None:
+        """Apply this frame's observations to matched OC-SORT tracklets, batching the Kalman filter steps.
+
+        Each tracklet ends up as after its own `update`.
+
+        Args:
+            tracklets: OC-SORT tracklets matched to a detection on this frame.
+            bboxes: The matching bounding box per tracklet, `[x1, y1, x2, y2]`.
+            timing: Predict timing for ORU replay sub-step scaling.
+        """
+        if len(tracklets) != len(bboxes):
+            raise ValueError("tracklets and bboxes must have the same length")
+        matched = cast("Sequence[OCSORTTracklet]", tracklets)
+        if not BaseTracklet._can_batch(matched, "update"):
+            for tracklet, bbox in zip(matched, bboxes):
+                tracklet.update(bbox, timing)
+            return
+        for tracklet, bbox in zip(matched, bboxes):
+            tracklet._prepare_observation(bbox, timing)
+        batched = BaseStateEstimator._try_update_batch([tracklet.state_estimator for tracklet in matched], bboxes)
+        for tracklet, bbox in zip(matched, bboxes):
+            if not batched:
+                tracklet.state_estimator.update(bbox)
+            tracklet._record_observation(bbox)
+
+    def _prepare_observation(self, bbox: np.ndarray, timing: PredictTiming) -> None:
+        """Estimate the velocity and replay a lost gap, before the filter sees `bbox`."""
         # Compute velocity only after the track has been observed at least once
         # (matches original OC-SORT: velocity is None until 2nd match)
         previous_box = self.get_k_previous_obs()
@@ -405,11 +444,8 @@ class OCSORTTracklet(BaseTracklet):
         if not self._observed and self._frozen_state is not None:
             self._unfreeze(bbox, timing)
 
-        # Update KF with the real observation
-        # (after ORU this is the final update at the correct time step;
-        #  without ORU this is the normal measurement update)
-        self.state_estimator.update(bbox)
-
+    def _record_observation(self, bbox: np.ndarray) -> None:
+        """Store `bbox` after the filter consumed it."""
         self._observed = True
         self.time_since_update = 0
         self.time_since_update_seconds = 0.0
@@ -433,6 +469,15 @@ class OCSORTTracklet(BaseTracklet):
         Returns:
             Predicted bounding box `[x1, y1, x2, y2]`.
         """
+        self._prepare_predict()
+        self.state_estimator.predict(timing.frame_step, timing.frame_rate)
+        self._finish_predict(timing)
+        return self.state_estimator.state_to_bbox()
+
+    _batch_predict_method = predict
+
+    def _prepare_predict(self) -> None:
+        """Freeze the state on the first miss, before the filter moves it."""
         # Freeze KF state on the first miss. At the start of predict,
         # time_since_update reflects last frame: if it is already > 0 and
         # _observed is still True, the track went unmatched last frame and
@@ -442,13 +487,12 @@ class OCSORTTracklet(BaseTracklet):
             self._freeze()
             self._observed = False
 
-        self.state_estimator.predict(timing.frame_step, timing.frame_rate)
-
+    def _finish_predict(self, timing: PredictTiming) -> None:
+        """Reset the hit counter after a miss and advance the miss clocks."""
         if self.time_since_update > 0:
             self.number_of_successful_consecutive_updates = 0
 
         self._advance_miss_clocks(timing)
-        return self.state_estimator.state_to_bbox()
 
     def apply_camera_motion(self, affine_mtx: np.ndarray) -> None:
         """Warp the stored observations and the ORU frozen state by a camera-motion transform.

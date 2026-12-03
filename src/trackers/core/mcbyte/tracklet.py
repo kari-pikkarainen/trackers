@@ -50,11 +50,20 @@ class McByteTracklet(ScaleAwareNoiseTracklet):
         In the McByte flow **only matched tracks** call ``update(bbox)`` with an actual bounding box.  Unmatched tracks
         simply skip ``update`` (their ``time_since_update`` is incremented in ``predict`` instead).
         """
-        self._refresh_measurement_noise_from_state()
+        self._prepare_update()
         self.state_estimator.update(bbox)
+        self.mark_updated()
+
+    _batch_update_method = update
+
+    def _prepare_update(self) -> None:
+        """Size the measurement noise to the current box."""
+        self._refresh_measurement_noise_from_state()
+
+    def mark_updated(self) -> None:
+        """Clamp the box, reset the miss clocks and count the update."""
         self._clamp_state_bbox()
-        self.time_since_update = 0
-        self.time_since_update_seconds = 0.0
+        super().mark_updated()
         self.number_of_successful_updates += 1
 
     def predict(self, timing: PredictTiming = FIXED_RATE_TIMING) -> np.ndarray:
@@ -71,11 +80,21 @@ class McByteTracklet(ScaleAwareNoiseTracklet):
         Returns:
             Predicted bounding box ``[x1, y1, x2, y2]``.
         """
-        self._refresh_process_noise_from_state()
+        self._prepare_predict()
         self.state_estimator.predict(timing.frame_step, timing.frame_rate)
+        self._finish_predict(timing)
+        return self.state_estimator.state_to_bbox()
+
+    _batch_predict_method = predict
+
+    def _prepare_predict(self) -> None:
+        """Size the process noise to the current box."""
+        self._refresh_process_noise_from_state()
+
+    def _finish_predict(self, timing: PredictTiming) -> None:
+        """Clamp the box and advance the miss clocks."""
         self._clamp_state_bbox()
         self._advance_miss_clocks(timing)
-        return self.state_estimator.state_to_bbox()
 
     def get_state_bbox(self) -> np.ndarray:
         """Return the current bounding-box estimate in xyxy format."""

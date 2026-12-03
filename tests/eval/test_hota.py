@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import tracemalloc
 from typing import Any
 
 import numpy as np
@@ -520,3 +521,30 @@ class TestAggregateHOTAMetrics:
         agg_result = aggregate_hota_metrics([high_quality, low_quality])
 
         assert agg_result["HOTA"] > low_quality["HOTA"]
+
+
+def test_compute_hota_metrics_counts_long_tracks_exactly() -> None:
+    """A perfect track longer than a small integer can count still scores one."""
+    frames = 70_000
+    ids = [np.array([0])] * frames
+    similarity = [np.array([[1.0]])] * frames
+
+    result = compute_hota_metrics(ids, ids, similarity)
+
+    assert result["HOTA"] == pytest.approx(1.0)
+    assert result["AssA"] == pytest.approx(1.0)
+
+
+def test_compute_hota_metrics_uses_small_counts_for_short_sequences() -> None:
+    """Peak memory stays below what eight-byte match counts alone would need."""
+    ids = [np.arange(500)] * 3
+    similarity = [np.eye(500)] * 3
+
+    tracemalloc.start()
+    try:
+        compute_hota_metrics(ids, ids, similarity)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 19 * 500 * 500 * 8

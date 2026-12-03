@@ -12,6 +12,11 @@ import numpy as np
 from numpy.typing import NDArray
 
 
+def _runs(obj: object, name: str, function: object) -> bool:
+    """Return whether `obj.name` is `function`, not replaced by a subclass or on the object."""
+    return getattr(getattr(obj, name), "__func__", None) is function
+
+
 class KalmanFilter:
     """Generic Kalman filter for state estimation.
 
@@ -97,6 +102,27 @@ class KalmanFilter:
         self.state_prior = self.state
         self.state_covariance_prior = self.state_covariance
 
+    @staticmethod
+    def predict_batch(filters: Sequence[KalmanFilter]) -> None:
+        """Predict several filters of equal dimensions with stacked linear algebra.
+
+        Each filter ends up as after its own `predict`, with arrays of its own. Nothing changes if
+        the calculation raises.
+
+        Args:
+            filters: Distinct filters to predict; at least one.
+        """
+        states = np.stack([kf.state for kf in filters])
+        covariances = np.stack([kf.state_covariance for kf in filters])
+        transitions = np.stack([kf.transition_mtx for kf in filters])
+        noises = np.stack([kf.process_noise for kf in filters])
+        states = transitions @ states
+        covariances = transitions @ covariances @ transitions.transpose(0, 2, 1) + noises
+        for i, kf in enumerate(filters):
+            # A view would keep the arrays of the whole batch alive.
+            kf.state = kf.state_prior = states[i].copy()
+            kf.state_covariance = kf.state_covariance_prior = covariances[i].copy()
+
     def update(self, z: NDArray[np.float64] | None) -> None:
         """Update state estimate with measurement.
 
@@ -148,18 +174,17 @@ class KalmanFilter:
     ) -> None:
         """Update several filters with one observation each, using batched linear algebra.
 
-        The filters must describe the same model (equal ``dim_x``, ``dim_z``, ``observation_mtx``
-        and ``measurement_noise``) — as filters owned by tracklets of one tracker do. Only the
-        state and covariance differ, so the algebra is stacked into `(N, dim_x, 1)` /
-        `(N, dim_x, dim_x)` arrays and evaluated once. Each filter ends up in the same state as
-        calling `update` on it individually.
+        The filters must have equal `dim_x`, `dim_z` and `observation_mtx`. Unless `check_models` is
+        off, they must also have equal `measurement_noise`. The algebra is stacked into
+        `(N, dim_x, 1)` / `(N, dim_x, dim_x)` arrays and evaluated once. Each filter ends up in the
+        same state as calling `update` on it individually, with arrays of its own.
 
         Args:
             filters: Filters to update; at least one.
             measurements: One measurement per filter, each shaped `(dim_z, 1)`.
-            check_models: Verify that every filter shares the reference model. Callers that
-                already know it — the tracklets of one tracker are constructed from one estimator
-                class — can turn this off to skip the per-filter matrix comparison.
+            check_models: Verify that the filters share `observation_mtx` and `measurement_noise`. When
+                off, the caller must ensure equal `observation_mtx`, and each filter's own
+                `measurement_noise` is used.
 
         Raises:
             ValueError: If the two sequences differ in length, or the filters do not share one model.
@@ -181,7 +206,7 @@ class KalmanFilter:
                 raise ValueError("update_batch requires filters with the same model")
 
         # Preserve custom corrections and their side effects when called directly.
-        if any(type(kf).update is not KalmanFilter.update for kf in filters):
+        if not all(_runs(kf, "update", KalmanFilter.update) for kf in filters):
             for kf, measurement in zip(filters, measurements):
                 kf.update(measurement)
             return
@@ -191,7 +216,10 @@ class KalmanFilter:
         observations = np.stack([np.asarray(z, dtype=np.float64).reshape((dim_z, 1)) for z in measurements])
 
         observation_mtx = first.observation_mtx
+        # One noise matrix per filter, unless they all share the same one.
         measurement_noise = first.measurement_noise
+        if not check_models and any(kf.measurement_noise is not measurement_noise for kf in filters):
+            measurement_noise = np.stack([kf.measurement_noise for kf in filters])
 
         innovations = observations - observation_mtx @ states
         cov_times_obs_t = covariances @ observation_mtx.T
@@ -205,11 +233,12 @@ class KalmanFilter:
         covariances_post = i_kh @ covariances @ i_kh_t + kalman_gains @ measurement_noise @ gain_t
 
         for i, kf in enumerate(filters):
-            kf.state = states_post[i]
-            kf.state_covariance = covariances_post[i]
-            kf.kalman_gain = kalman_gains[i]
-            kf.innovation = innovations[i]
-            kf.innovation_cov = innovations_cov[i]
+            # A view would keep the arrays of the whole batch alive.
+            kf.state = states_post[i].copy()
+            kf.state_covariance = covariances_post[i].copy()
+            kf.kalman_gain = kalman_gains[i].copy()
+            kf.innovation = innovations[i].copy()
+            kf.innovation_cov = innovations_cov[i].copy()
             kf.state_post = kf.state
             kf.state_covariance_post = kf.state_covariance
 

@@ -11,6 +11,7 @@ from collections.abc import Sequence
 
 import numpy as np
 
+from trackers.utils.kalman_filter import _runs
 from trackers.utils.predict_timing import FIXED_RATE_TIMING, PredictTiming
 from trackers.utils.state_representations import BaseStateEstimator
 
@@ -58,16 +59,32 @@ class BaseTracklet(ABC):
             raise ValueError("tracklets and bboxes must have the same length")
         if not tracklets:
             return
-        # Only tracklet updates explicitly paired with mark_updated can safely bypass update().
-        if any(
-            getattr(type(tracklet), "_batch_update_method", None) is not type(tracklet).update for tracklet in tracklets
-        ):
+        if not BaseTracklet._can_batch(tracklets, "update"):
             for tracklet, bbox in zip(tracklets, bboxes):
                 tracklet.update(bbox)
             return
-        BaseStateEstimator.update_batch([tracklet.state_estimator for tracklet in tracklets], bboxes)
         for tracklet in tracklets:
+            tracklet._prepare_update()
+        batched = BaseStateEstimator._try_update_batch([tracklet.state_estimator for tracklet in tracklets], bboxes)
+        for tracklet, bbox in zip(tracklets, bboxes):
+            if not batched:
+                tracklet.state_estimator.update(bbox)
             tracklet.mark_updated()
+
+    @staticmethod
+    def _can_batch(tracklets: Sequence[BaseTracklet], method: str) -> bool:
+        """Return whether `method` can be split into the hooks around one batched filter step.
+
+        Only a `method` that its class explicitly paired with the hooks can be bypassed, so a
+        subclass or an object that replaces it keeps its own behavior.
+        """
+        attribute = f"_batch_{method}_method"
+        return len({id(tracklet) for tracklet in tracklets}) == len(tracklets) and all(
+            _runs(tracklet, method, getattr(type(tracklet), attribute, tracklet)) for tracklet in tracklets
+        )
+
+    def _prepare_update(self) -> None:
+        """Refresh what the filter correction reads, such as size-dependent measurement noise."""
 
     def mark_updated(self) -> None:
         """Record that this tracklet has just consumed an observation.
@@ -77,6 +94,37 @@ class BaseTracklet(ABC):
         """
         self.time_since_update = 0
         self.time_since_update_seconds = 0.0
+
+    @staticmethod
+    def predict_batch(tracklets: Sequence[BaseTracklet], timing: PredictTiming = FIXED_RATE_TIMING) -> None:
+        """Predict several tracklets, batching the Kalman filter steps.
+
+        Each tracklet ends up as after its own `predict`.
+
+        Args:
+            tracklets: Tracklets to advance by one predict step.
+            timing: Predict-step timing, as for `predict`.
+        """
+        if not BaseTracklet._can_batch(tracklets, "predict"):
+            for tracklet in tracklets:
+                tracklet.predict(timing)
+            return
+        for tracklet in tracklets:
+            tracklet._prepare_predict()
+        batched = BaseStateEstimator._try_predict_batch(
+            [tracklet.state_estimator for tracklet in tracklets], timing.frame_step, timing.frame_rate
+        )
+        for tracklet in tracklets:
+            if not batched:
+                tracklet.state_estimator.predict(timing.frame_step, timing.frame_rate)
+            tracklet._finish_predict(timing)
+
+    def _prepare_predict(self) -> None:
+        """Refresh what the filter prediction reads, such as size-dependent process noise."""
+
+    def _finish_predict(self, timing: PredictTiming) -> None:
+        """Do the bookkeeping that follows the filter prediction."""
+        self._advance_miss_clocks(timing)
 
     def _advance_miss_clocks(self, timing: PredictTiming) -> None:
         """Advance miss counters by one step.

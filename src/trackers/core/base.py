@@ -602,9 +602,11 @@ class BaseTracker(ABC):
         if timing.skip_predict:
             return {}
         if return_predictions:
-            return {tracklet: tracklet.predict(timing) for tracklet in tracklets}
-        for tracklet in tracklets:
-            tracklet.predict(timing)
+            if not BaseTracklet._can_batch(tracklets, "predict"):
+                return {tracklet: tracklet.predict(timing) for tracklet in tracklets}
+            BaseTracklet.predict_batch(tracklets, timing)
+            return {tracklet: tracklet.state_estimator.state_to_bbox() for tracklet in tracklets}
+        BaseTracklet.predict_batch(tracklets, timing)
         return {}
 
     def _lost_track_time_budget(

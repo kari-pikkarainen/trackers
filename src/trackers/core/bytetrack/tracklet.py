@@ -76,12 +76,18 @@ class ByteTrackTracklet(BaseTracklet):
         Returns:
             Predicted bounding box `[x1, y1, x2, y2]`.
         """
+        self._prepare_predict()
         self.state_estimator.predict(timing.frame_step, timing.frame_rate)
+        self._finish_predict(timing)
+        return self.state_estimator.state_to_bbox()
 
+    _batch_predict_method = predict
+
+    def _finish_predict(self, timing: PredictTiming) -> None:
+        """Reset the hit counter after a miss and advance the miss clocks."""
         if self.time_since_update > 0:
             self.number_of_successful_consecutive_updates = 0
         self._advance_miss_clocks(timing)
-        return self.state_estimator.state_to_bbox()
 
     def get_state_bbox(self) -> np.ndarray:
         """Get current bounding box estimate from the filter/state."""

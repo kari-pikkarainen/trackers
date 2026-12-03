@@ -310,9 +310,9 @@ class CBIoUTracker(BoTSORTTracker):
             iou_matrix, self.minimum_iou_threshold_first_assoc
         )
 
+        BoTSORTTracklet.update_batch([strack_pool[row] for row, _ in matched], [high_boxes[col] for _, col in matched])
         for row, col in matched:
             track = strack_pool[row]
-            track.update(high_boxes[col])
             if track.number_of_successful_updates >= self.minimum_consecutive_frames and track.tracker_id == -1:
                 track.tracker_id = self._allocate_tracker_id()
             out_det_indices.append(int(high_indices[col]))
@@ -324,9 +324,11 @@ class CBIoUTracker(BoTSORTTracker):
         iou_matrix = self._biou_matrix(remaining_tracked, low_boxes, self.iou_second, predicted_state_boxes)
         matched, _, unmatched_low = self._get_associated_indices(iou_matrix, self.minimum_iou_threshold_second_assoc)
 
+        BoTSORTTracklet.update_batch(
+            [remaining_tracked[row] for row, _ in matched], [low_boxes[col] for _, col in matched]
+        )
         for row, col in matched:
             track = remaining_tracked[row]
-            track.update(low_boxes[col])
             if track.number_of_successful_updates >= self.minimum_consecutive_frames and track.tracker_id == -1:
                 track.tracker_id = self._allocate_tracker_id()
             out_det_indices.append(int(low_indices[col]))
@@ -352,10 +354,13 @@ class CBIoUTracker(BoTSORTTracker):
                 iou_matrix, self.minimum_iou_threshold_unconfirmed_assoc
             )
 
+            BoTSORTTracklet.update_batch(
+                [unconfirmed_tracks[row] for row, _ in matched_uc],
+                [high_boxes[unmatched_high_list[col]] for _, col in matched_uc],
+            )
             for row, col in matched_uc:
                 track = unconfirmed_tracks[row]
                 orig_high_idx = unmatched_high_list[col]
-                track.update(high_boxes[orig_high_idx])
                 if track.number_of_successful_updates >= self.minimum_consecutive_frames and track.tracker_id == -1:
                     track.tracker_id = self._allocate_tracker_id()
                 out_det_indices.append(int(high_indices[orig_high_idx]))

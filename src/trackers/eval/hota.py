@@ -183,8 +183,10 @@ def compute_hota_metrics(
 
     # Per-alpha co-occurrence counts, stacked along the alpha axis as a single
     # `(num_alphas, num_gt_ids, num_tracker_ids)` array so the second pass can
-    # scatter all alphas in one vectorized op.
-    matches_counts: np.ndarray = np.zeros((num_alphas, num_gt_ids, num_tracker_ids), dtype=np.float64)
+    # scatter all alphas in one vectorized op. A pair matches at most once per
+    # timestep, so the smallest integer type that can count the timesteps is exact.
+    count_dtype = np.min_scalar_type(len(gt_ids))
+    matches_counts: np.ndarray = np.zeros((num_alphas, num_gt_ids, num_tracker_ids), dtype=count_dtype)
 
     # Second pass: calculate scores for each timestep (ref: hota.py:72-88)
     for t, (gt_ids_t, tracker_ids_t) in enumerate(zip(gt_ids, tracker_ids)):
@@ -229,7 +231,7 @@ def compute_hota_metrics(
 
     # Calculate association scores for each alpha (ref: hota.py:105-112)
     for a in range(num_alphas):
-        matches_count = matches_counts[a]
+        matches_count = matches_counts[a].astype(np.float64)
 
         # AssA: association accuracy (ref: hota.py:107-108)
         ass_a_mat = matches_count / np.maximum(1, gt_id_count + tracker_id_count - matches_count)

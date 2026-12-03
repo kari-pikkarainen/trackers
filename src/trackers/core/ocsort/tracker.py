@@ -336,8 +336,10 @@ class OCSORTTracker(BaseTracker):
             iou_matrix, direction_consistency_matrix
         )
 
+        OCSORTTracklet.update_batch(
+            [self.tracks[row] for row, _ in matched_indices], [high_boxes[col] for _, col in matched_indices], timing
+        )
         for row, col in matched_indices:
-            self.tracks[row].update(high_boxes[col], timing)
             tid = self.tracks[row].resolve_tracker_id(
                 self.minimum_consecutive_frames,
                 self.frame_count,
@@ -358,10 +360,14 @@ class OCSORTTracker(BaseTracker):
                 ocr_iou_matrix, np.zeros_like(ocr_iou_matrix)
             )
 
+            OCSORTTracklet.update_batch(
+                [self.tracks[unmatched_tracks[row]] for row, _ in ocr_matched],
+                [high_boxes[unmatched_detections[col]] for _, col in ocr_matched],
+                timing,
+            )
             for ocr_row, ocr_col in ocr_matched:
                 track_idx = unmatched_tracks[ocr_row]
                 det_idx = unmatched_detections[ocr_col]
-                self.tracks[track_idx].update(high_boxes[det_idx], timing)
                 tid = self.tracks[track_idx].resolve_tracker_id(
                     self.minimum_consecutive_frames,
                     self.frame_count,
